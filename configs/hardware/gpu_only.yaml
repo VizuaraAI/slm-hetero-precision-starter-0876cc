@@ -1,0 +1,30 @@
+# Single-engine control profile.
+#
+# Same GPU numbers as generic_unified_soc, with the CPU and NPU removed. Use it
+# to produce the "mixed precision, single engine" and "uniform precision"
+# baseline rows of the paper's table without touching any other code:
+#
+#   python -m src.cli assign --set hardware.profile=gpu_only
+
+name: gpu_only
+shared_memory_mb: 6144.0
+notes: >
+  Control profile with one engine. Any difference between a plan solved here
+  and a plan solved on generic_unified_soc is attributable to heterogeneity.
+
+engines:
+  - name: GPU
+    supported_bits: [16, 8, 4]
+    gmacs_per_s:
+      16: 1400.0
+      8: 2200.0
+      4: 2600.0
+    mem_bw_gb_s: 60.0
+    dispatch_ms: 0.040
+    energy_per_mac:
+      16: 1.00
+      8: 0.58
+      4: 0.36
+
+boundary_sync_ms: {}
+boundary_ms_per_mb: {}

@@ -1,0 +1,30 @@
+# Core. Pin the majors, let the patches float.
+torch>=2.4,<3.0
+transformers>=4.44,<5.0
+datasets>=2.20,<4.0
+accelerate>=0.33,<2.0
+tokenizers>=0.19
+safetensors>=0.4.3
+
+# Config, numerics, progress.
+pyyaml>=6.0
+numpy>=1.26
+tqdm>=4.66
+
+# Figures and analysis for the paper.
+matplotlib>=3.8
+pandas>=2.2
+
+# Optional but useful once you start comparing against published baselines.
+# Uncomment as you need them.
+# peft>=0.12                 # reference LoRA implementation
+# bitsandbytes>=0.43         # 8-bit and 4-bit reference kernels, CUDA only
+# auto-gptq>=0.7             # GPTQ baseline
+# autoawq>=0.2               # AWQ baseline
+# lm-eval>=0.4.3             # standardised harness, for the final numbers
+
+# Optional on-device runtimes, one per target. Install only the one that
+# matches your chip.
+# onnxruntime>=1.18          # generic, with the QNN or OpenVINO execution provider
+# openvino>=2024.3           # Intel Core Ultra NPU
+# coremltools>=8.0           # Apple silicon CPU / GPU / ANE
