@@ -15,7 +15,7 @@ the deployed model will actually make. Three terms make up the loss:
 
 ``L_boundary``
     hidden-state MSE against the teacher, measured only at the blocks where the
-    plan crosses from one engine to another. Those are the points where the
+    plan crosses from one backend to another. Those are the points where the
     deployed pipeline will re-tile and re-quantise the activation, so they are
     the points where drift is most expensive.
 
@@ -170,7 +170,7 @@ def distillation_loss(
 
 
 def boundary_layers(plan: Plan) -> List[int]:
-    """Indices of blocks whose output crosses to a different engine."""
+    """Indices of blocks whose output crosses to a different backend."""
 
     return [
         i
@@ -184,7 +184,7 @@ def boundary_loss(
     teacher_hidden: Sequence[torch.Tensor],
     indices: Sequence[int],
 ) -> torch.Tensor:
-    """MSE between student and teacher hidden states at engine boundaries.
+    """MSE between student and teacher hidden states at backend boundaries.
 
     ``hidden_states`` from a Hugging Face model has ``n_blocks + 1`` entries
     (the embedding output first), so block ``i``'s output is at index ``i+1``.

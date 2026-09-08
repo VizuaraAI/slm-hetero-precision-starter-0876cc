@@ -1,12 +1,19 @@
-"""Cost model for a heterogeneous shared-memory SoC.
+"""Cost model for one accelerator and the execution backends it offers.
 
-The assumption this project is built on: CPU, GPU and NPU sit on one die and
-share one physical memory pool, so moving a layer from one engine to another
-does *not* copy the weights. What it does cost is a boundary event: the
-activation tensor has to be flushed to a point both engines agree on, possibly
-re-tiled, possibly converted between dtypes, and the two command queues have
-to synchronise. That boundary cost is small but not zero, and it is exactly
-what a naive "put the cheap layers on the NPU" heuristic forgets.
+The assumption this project is built on: a single GPU is not a single way of
+running a layer. The tensor-core datapath, the weight-only dequantisation
+kernels and the host-offload path are three different *engines* in the sense
+this module means it: each has its own menu of numeric formats, its own
+effective throughput, and its own memory pool. Choosing between them per layer
+is a real degree of freedom, separate from choosing the bit width.
+
+Moving a layer from one backend to another does not necessarily copy weights,
+but it is never free. Inside the GPU the activation has to be converted between
+the format the tensor core produces and the one the dequant kernel consumes,
+fusion is lost and the CUDA graph is broken. Crossing to the host path is a
+PCIe round trip and costs orders of magnitude more. That boundary cost is
+exactly what a naive "put the cheap layers on the cheap kernel" heuristic
+forgets.
 
 A profile is a YAML file under ``configs/hardware/``. Start with the analytic
 numbers, then replace them with measurements from your own device using
@@ -36,28 +43,42 @@ class LayerShape:
 
 @dataclass
 class Engine:
-    """One processing engine on the SoC."""
+    """One execution backend: a kernel family, its formats and its memory."""
 
     name: str
     supported_bits: List[int]
-    # Effective throughput in giga-MACs per second, per precision. Real chips
-    # are super-linear in the low-bit direction on the NPU and roughly flat on
-    # the CPU, which is the whole reason a mixed plan can win.
+    # Effective throughput in giga-MACs per second, per precision. The native
+    # tensor-core path is super-linear in the low-bit direction while the
+    # weight-only dequant path is roughly flat, which is the whole reason a
+    # mixed plan can win.
     gmacs_per_s: Dict[int, float]
-    # Sustained share of memory bandwidth this engine gets, in GB/s.
+    # Sustained bandwidth this backend actually gets, in GB/s.
     mem_bw_gb_s: float
     # Fixed per-layer dispatch/launch overhead in milliseconds.
     dispatch_ms: float = 0.0
-    # Relative energy per MAC, normalised so that the GPU at 16 bits is 1.0.
+    # Relative energy per MAC, normalised so that the native path at 16 bits
+    # is 1.0.
     energy_per_mac: Dict[int, float] = field(default_factory=dict)
+    # Whether a block placed here occupies accelerator memory. A host-offload
+    # backend is not resident, so it does not count against the memory budget:
+    # that is the only reason offload is ever worth its PCIe cost.
+    resident: bool = True
+    # Multiplier on the measured sensitivity table, per precision. Two backends
+    # can run "4 bits" and still not run the same 4 bits: a hardware microscaled
+    # format has a fixed block size and a fixed scale type, while a weight-only
+    # dequant kernel lets you pick the group size and an asymmetric grid. 1.0
+    # means "this backend uses the same grid the profiler measured", so exactly
+    # one backend per bit width should be 1.0 and the others are measured
+    # relative to it in Stage 1.
+    quality_factor: Dict[int, float] = field(default_factory=dict)
 
     def supports(self, bits: int) -> bool:
         return bits in self.supported_bits
 
 
 @dataclass
-class SoCProfile:
-    """A named device: its engines and the cost of crossing between them."""
+class DeviceProfile:
+    """A named device: its backends and the cost of crossing between them."""
 
     name: str
     engines: List[Engine]
@@ -65,7 +86,8 @@ class SoCProfile:
     # across the boundary, plus a fixed synchronisation term.
     boundary_ms_per_mb: Dict[str, float] = field(default_factory=dict)
     boundary_sync_ms: Dict[str, float] = field(default_factory=dict)
-    # Total shared memory available to the model, in megabytes.
+    # Accelerator memory available to the model, in megabytes. For a discrete
+    # GPU this is usable VRAM, not the sticker capacity.
     shared_memory_mb: float = 4096.0
     notes: str = ""
 
@@ -82,7 +104,7 @@ class SoCProfile:
         return [e.name for e in self.engines]
 
     def options(self, candidate_bits: Sequence[int]) -> List[tuple]:
-        """Every (engine, bits) pair this device can actually run."""
+        """Every (backend, bits) pair this device can actually run."""
 
         return [
             (e.name, b)
@@ -116,6 +138,20 @@ class SoCProfile:
 
         return max(compute_ms, bandwidth_ms) + e.dispatch_ms
 
+    def quality_scale(self, engine_name: str, bits: int) -> float:
+        """How much worse this backend's grid is than the profiled reference.
+
+        The sensitivity table is measured once, under one quantisation grid.
+        This factor carries the fact that a different backend running the same
+        nominal bit width may use a different grid and therefore lose a
+        different amount. It is 1.0 by default, which reproduces the behaviour
+        of a table that depends on bit width alone.
+        """
+
+        if bits >= 16:
+            return 1.0
+        return self.engine(engine_name).quality_factor.get(bits, 1.0)
+
     def layer_energy(self, layer: LayerShape, engine_name: str, bits: int) -> float:
         """Relative energy for one token, in arbitrary but consistent units."""
 
@@ -134,7 +170,7 @@ class SoCProfile:
         """Cost of handing the activation from ``src`` to ``dst``.
 
         ``src is None`` means this is the first layer, so there is nothing to
-        hand over. Staying on the same engine is free.
+        hand over. Staying on the same backend is free.
         """
 
         if src is None or src == dst:
@@ -145,8 +181,24 @@ class SoCProfile:
         sync = self.boundary_sync_ms.get(key, 0.0)
         return sync + per_mb * act_mb
 
-    def layer_memory_mb(self, layer: LayerShape, bits: int, group_size: int = 128) -> float:
-        """Resident weight bytes for this layer under the given precision."""
+    def layer_memory_mb(
+        self,
+        layer: LayerShape,
+        bits: int,
+        group_size: int = 128,
+        engine_name: Optional[str] = None,
+    ) -> float:
+        """Accelerator memory this layer occupies under the given precision.
+
+        ``engine_name`` matters because a block placed on a non-resident
+        backend (host offload) streams its weights over the bus and therefore
+        costs no VRAM. Pass ``None`` to get the resident cost regardless, which
+        is what you want when you are reporting total weight bytes rather than
+        peak accelerator memory.
+        """
+
+        if engine_name is not None and not self.engine(engine_name).resident:
+            return 0.0
 
         mb = layer.params * bits / 8.0 / 1e6
         if bits < 16 and group_size > 0:
@@ -169,7 +221,7 @@ def _int_keys(d: Optional[dict]) -> Dict[int, float]:
     return {int(k): float(v) for k, v in (d or {}).items()}
 
 
-def load_profile(name: str, profiles_dir: str = "configs/hardware") -> SoCProfile:
+def load_profile(name: str, profiles_dir: str = "configs/hardware") -> DeviceProfile:
     """Load ``<profiles_dir>/<name>.yaml``."""
 
     path = pathlib.Path(profiles_dir) / f"{name}.yaml"
@@ -186,10 +238,12 @@ def load_profile(name: str, profiles_dir: str = "configs/hardware") -> SoCProfil
             mem_bw_gb_s=float(e["mem_bw_gb_s"]),
             dispatch_ms=float(e.get("dispatch_ms", 0.0)),
             energy_per_mac=_int_keys(e.get("energy_per_mac")),
+            resident=bool(e.get("resident", True)),
+            quality_factor=_int_keys(e.get("quality_factor")),
         )
         for e in raw["engines"]
     ]
-    return SoCProfile(
+    return DeviceProfile(
         name=raw.get("name", name),
         engines=engines,
         boundary_ms_per_mb={k: float(v) for k, v in (raw.get("boundary_ms_per_mb") or {}).items()},
@@ -199,12 +253,12 @@ def load_profile(name: str, profiles_dir: str = "configs/hardware") -> SoCProfil
     )
 
 
-def apply_measurements(profile: SoCProfile, path: str) -> SoCProfile:
+def apply_measurements(profile: DeviceProfile, path: str) -> DeviceProfile:
     """Overlay measured numbers produced by ``scripts/measure_engines.py``.
 
     The measurement file only needs the fields you actually measured; anything
-    missing keeps the analytic value, so you can replace the model one engine
-    at a time as you get access to hardware.
+    missing keeps the analytic value, so you can replace the model one backend
+    at a time as you get each kernel working.
     """
 
     raw = yaml.safe_load(pathlib.Path(path).read_text(encoding="utf-8")) or {}
@@ -216,6 +270,8 @@ def apply_measurements(profile: SoCProfile, path: str) -> SoCProfile:
             engine.mem_bw_gb_s = float(e_raw["mem_bw_gb_s"])
         if "dispatch_ms" in e_raw:
             engine.dispatch_ms = float(e_raw["dispatch_ms"])
+        if "quality_factor" in e_raw:
+            engine.quality_factor.update(_int_keys(e_raw["quality_factor"]))
     for key, value in (raw.get("boundary_ms_per_mb") or {}).items():
         profile.boundary_ms_per_mb[key] = float(value)
     for key, value in (raw.get("boundary_sync_ms") or {}).items():

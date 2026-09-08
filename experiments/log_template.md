@@ -15,18 +15,21 @@ Run `python -m src.cli evaluate` and it writes `runs/<name>/results.json` plus
 ## Main results table
 
 Quality columns are measured. Cost columns are modelled from the hardware
-profile unless the row says `measured`. Keep that distinction visible.
+profile unless the row says `measured`. Keep that distinction visible: on this
+project most of the profile becomes measurable once `scripts/measure_engines.py`
+has run, so the honest label should improve week by week rather than stay at
+`modelled`.
 
 | Run name | Method | Model | Profile | Avg bits | WikiText-2 ppl | Mean task acc (%) | Latency (ms/tok) | Memory (MB) | Boundaries | Cost source | Date |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| | FP16, single engine | Qwen2.5-0.5B | generic_unified_soc | 16.00 | | | | | 0 | modelled | |
-| | Uniform INT8, single engine | Qwen2.5-0.5B | generic_unified_soc | 8.00 | | | | | 0 | modelled | |
-| | Uniform INT4, GPTQ | Qwen2.5-0.5B | generic_unified_soc | 4.00 | | | | | 0 | modelled | |
-| | Uniform INT4 + QLoRA | Qwen2.5-0.5B | generic_unified_soc | 4.00 | | | | | 0 | modelled | |
-| | Mixed precision, single engine | Qwen2.5-0.5B | gpu_only | | | | | | 0 | modelled | |
-| | Heterogeneous, uniform precision | Qwen2.5-0.5B | generic_unified_soc | 4.00 | | | | | | modelled | |
-| | CoPE, no fine-tuning | Qwen2.5-0.5B | generic_unified_soc | | | | | | | modelled | |
-| | **CoPE (ours)** | Qwen2.5-0.5B | generic_unified_soc | | | | | | | modelled | |
+| | BF16, single backend | Qwen2.5-0.5B | rtx5070_16gb | 16.00 | | | | | 0 | modelled | |
+| | Uniform INT8, single backend | Qwen2.5-0.5B | rtx5070_16gb | 8.00 | | | | | 0 | modelled | |
+| | Uniform INT4, GPTQ | Qwen2.5-0.5B | rtx5070_16gb | 4.00 | | | | | 0 | modelled | |
+| | Uniform INT4 + QLoRA | Qwen2.5-0.5B | rtx5070_16gb | 4.00 | | | | | 0 | modelled | |
+| | Mixed precision, single backend | Qwen2.5-0.5B | single_backend | | | | | | 0 | modelled | |
+| | Multi-backend, uniform precision | Qwen2.5-0.5B | rtx5070_16gb | 4.00 | | | | | | modelled | |
+| | CoPE, no fine-tuning | Qwen2.5-0.5B | rtx5070_16gb | | | | | | | modelled | |
+| | **CoPE (ours)** | Qwen2.5-0.5B | rtx5070_16gb | | | | | | | modelled | |
 
 ## Ablations
 
@@ -39,8 +42,9 @@ Maps to Figure 2(b). Each row changes exactly one thing from the CoPE row above.
 | | no re-assignment | `finetune.reassign_at_fraction: null` | | | | |
 | | no distillation | `finetune.distill_alpha: 0` | | | | |
 | | no boundary loss | `finetune.boundary_beta: 0` | | | | |
-| | uniform placement | every block on the fastest engine | | | | |
-| | CPU + GPU only | NPU removed from the profile | | | | |
+| | uniform placement | every block on the fastest backend | | | | |
+| | no host offload | `hardware.profile: no_host_offload` | | | | |
+| | measured quality_factor | Stage 1 re-run per backend grid, not the guessed values | | | | |
 
 ## Sensitivity estimator check
 
@@ -52,14 +56,14 @@ Maps to Figure 2(b). Each row changes exactly one thing from the CoPE row above.
 
 Fills Figure 2(a). One row per latency budget from `scripts/sweep_budget.sh`.
 
-| Budget (ms/tok) | Avg bits | Achieved latency | Quality loss | Engine histogram | Boundaries | Feasible |
+| Budget (ms/tok) | Avg bits | Achieved latency | Quality loss | Backend histogram | Boundaries | Feasible |
 |---|---|---|---|---|---|---|
-| 8 | | | | | | |
-| 12 | | | | | | |
-| 16 | | | | | | |
-| 20 | | | | | | |
-| 26 | | | | | | |
-| 34 | | | | | | |
+| 0.45 | | | | | | |
+| 0.50 | | | | | | |
+| 0.55 | | | | | | |
+| 0.65 | | | | | | |
+| 0.75 | | | | | | |
+| 0.90 | | | | | | |
 
 ---
 
@@ -76,7 +80,7 @@ Copy this block per run.
 - **Hypothesis (write this BEFORE you look at the result):**
 - **Result:**
 - **Did it match the hypothesis? If not, what is the most likely explanation?**
-- **Plan the solver returned** (paste the `plan.table()` output or the engine histogram):
+- **Plan the solver returned** (paste the `plan.table()` output or the backend histogram):
 - **Wall-clock cost:**
 - **Goes into which part of the paper:**
 - **Next action:**

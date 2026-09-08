@@ -3,13 +3,14 @@
 Everything in this project is simulated quantisation: weights stay in floating
 point and are rounded to the assigned grid on the forward pass, with a
 straight-through estimator on the backward pass. That is what lets you study
-the accuracy side of a precision plan on a laptop or a single GPU, before you
-ever touch a real NPU runtime.
+the accuracy side of a precision plan on your own GPU, before you ever build
+the matching low-bit kernel.
 
 The one detail worth being careful about is that the grid must match what the
 target kernel actually does. Weight-only, symmetric, per-output-channel, with
-a group size for sub-8-bit is the common denominator across GPTQ, AWQ, QNN and
-CoreML weight compression, so that is the default here.
+a group size for sub-8-bit is the common denominator across GPTQ, AWQ and the
+Marlin-style weight-only kernels, so that is the default here. It is also the
+reference grid the hardware profile's ``quality_factor`` is measured against.
 """
 
 from __future__ import annotations

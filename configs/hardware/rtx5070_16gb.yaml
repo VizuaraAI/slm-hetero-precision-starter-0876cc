@@ -1,0 +1,132 @@
+# The target device: one NVIDIA RTX 5070 class board with 16 GB of VRAM,
+# sitting in a host machine with DDR5 system memory behind PCIe.
+#
+# There is only one physical accelerator here, so "engine" does not mean a
+# separate chip. It means an *execution backend*: a distinct kernel family with
+# its own numeric formats, its own effective throughput and its own memory
+# pool. The three backends below are the ones you can actually reach from a
+# single consumer GPU:
+#
+#   TCORE  the tensor-core datapath running the formats the hardware executes
+#          natively (BF16, FP8, and the 4-bit microscaled format). Fastest, but
+#          the format menu is fixed by the silicon: no 3-bit, no custom group.
+#   WONLY  weight-only dequantisation kernels of the GPTQ/AWQ/Marlin family.
+#          Weights are stored at low bit width and expanded to BF16 in
+#          registers, so the math runs at BF16 rate and there is a dequant
+#          overhead, but the grid is yours: arbitrary group size, and 3 bits,
+#          which the tensor core cannot express at all.
+#   HOST   the block's weights live in system RAM and stream over PCIe. Far
+#          slower, and it is the only way to take a block out of VRAM. It is
+#          the capacity valve, not a speed option.
+#
+# These numbers are plausible for this class of board. They are NOT measured.
+# Replace them with your own via scripts/measure_engines.py, then set
+# hardware.use_measured_costs: true in the run config. Everything downstream is
+# unchanged when you do.
+#
+# Units:
+#   gmacs_per_s     giga multiply-accumulates per second, per precision
+#   mem_bw_gb_s     sustained bandwidth this backend actually gets, GB/s
+#   dispatch_ms     fixed per-layer launch overhead, milliseconds
+#   energy_per_mac  relative energy, normalised so TCORE at 16 bits is 1.0
+#   resident        true if the block's weights occupy VRAM. Blocks on a
+#                   non-resident backend are not charged against the memory
+#                   budget, which is what makes offload a real option.
+#   quality_factor  multiplier on the measured sensitivity table. 1.0 means
+#                   this backend uses the same grid the profiler measured.
+#                   WONLY is the reference grid here, so TCORE carries the
+#                   penalty of running a format whose block size and scale
+#                   type are fixed by the silicon.
+
+name: rtx5070_16gb
+shared_memory_mb: 15360.0
+notes: >
+  Single RTX 5070 class GPU, 16 GB VRAM, illustrative numbers. The structure
+  that matters: TCORE is the fastest path but only expresses the formats the
+  tensor core implements, and pays for that in accuracy at 4 bits; WONLY is
+  slightly slower per layer but uses the grid the profiler measured and reaches
+  3 bits, which the tensor core cannot express at all; HOST frees VRAM at a
+  large PCIe cost. shared_memory_mb is usable VRAM after driver and display
+  overhead, not the sticker capacity. Every quality_factor below is a guess
+  until week 3, when profiling under each backend's own grid replaces it.
+
+engines:
+  - name: TCORE
+    supported_bits: [16, 8, 4]
+    resident: true
+    gmacs_per_s:
+      16: 90000.0
+      8: 180000.0
+      4: 340000.0
+    mem_bw_gb_s: 700.0
+    dispatch_ms: 0.008
+    energy_per_mac:
+      16: 1.00
+      8: 0.55
+      4: 0.32
+    # The native 4-bit format has a fixed block size and an FP8 scale, so it is
+    # a coarser grid than the group-wise integer one the profiler measures.
+    quality_factor:
+      8: 1.05
+      4: 1.35
+
+  - name: WONLY
+    supported_bits: [8, 4, 3]
+    resident: true
+    # Dequantisation is ALU work the tensor core does not have to do, and the
+    # matmul itself still runs at BF16 rate, so effective throughput is an
+    # order of magnitude below the native path even though the bytes read are
+    # the same. Decode is bandwidth bound, so this backend is still fast; it is
+    # just never the fastest at a bit width TCORE also supports.
+    gmacs_per_s:
+      8: 45000.0
+      4: 40000.0
+      3: 34000.0
+    mem_bw_gb_s: 640.0
+    dispatch_ms: 0.008
+    energy_per_mac:
+      8: 0.70
+      4: 0.48
+      3: 0.42
+    # The reference grid: this is what src/sensitivity.py actually measures.
+    quality_factor:
+      8: 1.00
+      4: 1.00
+      3: 1.00
+
+  - name: HOST
+    supported_bits: [16, 8]
+    resident: false
+    gmacs_per_s:
+      16: 500.0
+      8: 900.0
+    # Effective streaming rate over PCIe, not the DDR5 rate: the weights have
+    # to cross the bus for every decoded token.
+    mem_bw_gb_s: 22.0
+    dispatch_ms: 0.050
+    energy_per_mac:
+      16: 6.00
+      8: 4.00
+    quality_factor:
+      8: 1.00
+
+# Cost of handing the activation from one backend to the next. Within the GPU
+# this is a kernel-family switch: the activation has to be converted between
+# the tensor core's format and the BF16 the dequant kernels consume, the fusion
+# opportunity is lost, and the CUDA graph is broken. Crossing to HOST is a real
+# PCIe round trip and costs roughly two orders of magnitude more.
+boundary_sync_ms:
+  TCORE->WONLY: 0.004
+  WONLY->TCORE: 0.004
+  TCORE->HOST: 0.220
+  HOST->TCORE: 0.220
+  WONLY->HOST: 0.220
+  HOST->WONLY: 0.220
+
+boundary_ms_per_mb:
+  TCORE->WONLY: 0.05
+  WONLY->TCORE: 0.05
+  TCORE->HOST: 32.0
+  HOST->TCORE: 32.0
+  WONLY->HOST: 32.0
+  HOST->WONLY: 32.0

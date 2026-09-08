@@ -1,21 +1,33 @@
 """Measure your own device and write a hardware profile overlay.
 
-The analytic numbers in ``configs/hardware/generic_unified_soc.yaml`` are there
-so that the pipeline runs on day one. They are not your chip. This script
-measures what it can from Python and writes a YAML overlay that
+The analytic numbers in ``configs/hardware/rtx5070_16gb.yaml`` are there so
+that the pipeline runs on day one. They are not your card. This script measures
+what it can from Python and writes a YAML overlay that
 ``src.hardware.apply_measurements`` folds on top of the base profile.
 
-What it can measure from plain PyTorch:
-  * effective GMAC/s for a matmul of the shape a transformer block actually
-    runs, per device that torch can see (cpu, cuda, mps)
-  * sustained memory bandwidth by streaming a large tensor
-  * per-launch dispatch overhead from a tiny matmul
+Running on one GPU rather than across separate chips is a real advantage here:
+almost everything the cost model needs is reachable from plain PyTorch, so the
+profile can be mostly measured rather than mostly modelled.
 
-What it cannot measure from plain PyTorch:
-  * the NPU, and true low-bit kernel throughput. Those need the vendor runtime
-    (QNN, OpenVINO, CoreML, Ethos-U). Measure them with the vendor profiler,
-    then hand-edit the numbers into the overlay file this script writes. The
-    file has a comment marking exactly where.
+What it measures:
+  * effective GMAC/s at BF16 for a matmul of the shape a transformer block
+    actually runs, on the GPU and on the host CPU
+  * sustained VRAM bandwidth, and host-to-device PCIe bandwidth
+  * per-launch dispatch overhead
+  * the TCORE->WONLY boundary cost, approximated by the cost of an extra
+    kernel launch plus a dtype conversion of one block activation
+  * the ->HOST boundary cost, measured as a real PCIe round trip
+
+What it cannot measure:
+  * throughput of low-bit kernels you have not installed yet. Torch has no
+    native FP8 or INT4 block matmul in the shape this project needs, so the
+    8-bit, 4-bit and 3-bit rows are extrapolated from the BF16 measurement and
+    marked TODO. Replace each one as you get the corresponding kernel running
+    (for example a Marlin or AWQ kernel for WONLY, and a native FP8 or FP4
+    matmul for TCORE), and say in the paper which rows are measured.
+  * quality_factor. That is not a hardware number: it comes out of Stage 1,
+    by profiling sensitivity once per backend grid. Leave it in the base
+    profile until week 3.
 
 Usage:
     python scripts/measure_engines.py --out configs/hardware/measured.yaml
@@ -86,6 +98,58 @@ def measure_dispatch_ms(device: str, iters: int = 400) -> float:
     return time_matmul(device, 1, 8, 8, iters=iters, warmup=50) * 1e3
 
 
+def measure_pcie_gb_s(mb: int = 256, iters: int = 10) -> float:
+    """Host to device bandwidth over PCIe, using pinned memory."""
+
+    n = mb * 1024 * 1024 // 4
+    host = torch.empty(n, dtype=torch.float32).pin_memory()
+    dev = torch.empty(n, dtype=torch.float32, device="cuda")
+    dev.copy_(host, non_blocking=False)
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    for _ in range(iters):
+        dev.copy_(host, non_blocking=False)
+    torch.cuda.synchronize()
+    seconds = (time.perf_counter() - start) / iters
+    return (n * 4) / seconds / 1e9
+
+
+def measure_kernel_switch_ms(hidden: int = 896, iters: int = 400) -> float:
+    """Cost of the TCORE to WONLY hand-off, per event.
+
+    A backend switch on one GPU is not a copy. It is an extra kernel launch
+    plus a conversion of the activation between the format the tensor-core
+    kernel emits and the one the dequantisation kernel consumes. Timing a
+    small dtype round trip on a single block activation is a defensible lower
+    bound on that; the real number will be larger once fusion is lost, so say
+    "at least" when you report it.
+    """
+
+    x = torch.randn(1, hidden, device="cuda", dtype=torch.bfloat16)
+    for _ in range(50):
+        x.to(torch.float16).to(torch.bfloat16)
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    for _ in range(iters):
+        x.to(torch.float16).to(torch.bfloat16)
+    torch.cuda.synchronize()
+    return (time.perf_counter() - start) / iters * 1e3
+
+
+def measure_host_roundtrip_ms(hidden: int = 896, iters: int = 200) -> float:
+    """Cost of sending one block activation to the host and back over PCIe."""
+
+    x = torch.randn(1, hidden, device="cuda", dtype=torch.bfloat16)
+    for _ in range(20):
+        x.cpu().to("cuda")
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    for _ in range(iters):
+        x.cpu().to("cuda")
+    torch.cuda.synchronize()
+    return (time.perf_counter() - start) / iters * 1e3
+
+
 def available_devices() -> List[str]:
     devices = ["cpu"]
     if torch.cuda.is_available():
@@ -95,8 +159,18 @@ def available_devices() -> List[str]:
     return devices
 
 
-# torch device name -> profile engine name
-ENGINE_OF = {"cpu": "CPU", "cuda": "GPU", "mps": "GPU"}
+# torch device name -> the profile backends it can speak for. Both on-GPU
+# backends run on the same silicon, so one measurement seeds both; the CPU
+# measurement seeds the host-offload path.
+BACKENDS_OF = {"cpu": ["HOST"], "cuda": ["TCORE", "WONLY"], "mps": ["TCORE", "WONLY"]}
+
+# Extrapolation factors applied to the measured BF16 throughput, per backend
+# and per precision, until a real kernel replaces them.
+EXTRAPOLATE: Dict[str, Dict[int, float]] = {
+    "TCORE": {16: 1.0, 8: 2.0, 4: 3.8},
+    "WONLY": {8: 0.50, 4: 0.44, 3: 0.38},
+    "HOST": {16: 1.0, 8: 1.8},
+}
 
 
 def main() -> int:
@@ -110,54 +184,64 @@ def main() -> int:
         "# Measured overlay, produced by scripts/measure_engines.py.",
         "# Only the fields present here override the base profile.",
         "#",
-        "# FP16 throughput is measured. Low-bit entries below are copied from the",
-        "# base profile as a placeholder: torch has no int4 matmul, so you must",
-        "# fill them in from your vendor profiler (QNN, OpenVINO, CoreML).",
+        "# BF16 throughput, bandwidth and dispatch are measured. The low-bit",
+        "# rows are extrapolated from the BF16 measurement and are marked TODO:",
+        "# replace each one once you have the matching kernel running, and keep",
+        "# a note of which rows are measured for the paper's cost table.",
         "engines:",
     ]
 
     measured: Dict[str, dict] = {}
     for device in available_devices():
-        engine = ENGINE_OF[device]
-        print(f"[measure] {device} -> engine {engine}")
+        print(f"[measure] {device} -> backends {BACKENDS_OF[device]}")
         gmacs = measure_gmacs(device, args.hidden, args.intermediate)
         bw = measure_bandwidth_gb_s(device)
         dispatch = measure_dispatch_ms(device)
         print(f"  {gmacs:8.1f} GMAC/s   {bw:6.1f} GB/s   {dispatch:.4f} ms dispatch")
-        measured[engine] = {"gmacs": gmacs, "bw": bw, "dispatch": dispatch}
+        for backend in BACKENDS_OF[device]:
+            measured[backend] = {"gmacs": gmacs, "bw": bw, "dispatch": dispatch}
 
-    for engine, m in measured.items():
+    # The host-offload path is limited by the bus, not by system memory.
+    if "HOST" in measured and torch.cuda.is_available():
+        pcie = measure_pcie_gb_s()
+        print(f"[measure] PCIe host to device: {pcie:.1f} GB/s")
+        measured["HOST"]["bw"] = pcie
+
+    for backend, m in measured.items():
+        lines += [f"  - name: {backend}", "    gmacs_per_s:"]
+        for bits, factor in EXTRAPOLATE[backend].items():
+            tag = "# measured" if (backend != "WONLY" and bits == 16) else "# TODO measured kernel"
+            lines.append(f"      {bits}: {m['gmacs'] * factor:.1f}      {tag}")
         lines += [
-            f"  - name: {engine}",
-            "    gmacs_per_s:",
-            f"      16: {m['gmacs']:.1f}      # measured",
-            f"      8: {m['gmacs'] * 1.6:.1f}       # TODO replace with a measured int8 kernel",
-            f"      4: {m['gmacs'] * 1.9:.1f}       # TODO replace with a measured int4 kernel",
             f"    mem_bw_gb_s: {m['bw']:.1f}",
             f"    dispatch_ms: {m['dispatch']:.4f}",
         ]
 
-    if "NPU" not in measured:
+    if torch.cuda.is_available():
+        switch = measure_kernel_switch_ms(args.hidden)
+        host_rt = measure_host_roundtrip_ms(args.hidden)
+        print(f"[measure] backend switch {switch:.4f} ms, host round trip {host_rt:.4f} ms")
         lines += [
-            "  # No NPU is visible to torch. Add it by hand once you have vendor",
-            "  # profiler numbers, for example:",
-            "  # - name: NPU",
-            "  #   gmacs_per_s: {8: 4200.0, 4: 7800.0}",
-            "  #   mem_bw_gb_s: 48.0",
-            "  #   dispatch_ms: 0.075",
+            "",
+            "# Boundary costs, measured on this machine. The on-GPU number is a",
+            "# lower bound: it prices the format conversion and the extra launch,",
+            "# not the fusion you lose. The host number is a real PCIe round trip.",
+            "boundary_sync_ms:",
+            f"  TCORE->WONLY: {switch:.4f}",
+            f"  WONLY->TCORE: {switch:.4f}",
+            f"  TCORE->HOST: {host_rt:.4f}",
+            f"  HOST->TCORE: {host_rt:.4f}",
+            f"  WONLY->HOST: {host_rt:.4f}",
+            f"  HOST->WONLY: {host_rt:.4f}",
+        ]
+    else:
+        lines += [
+            "",
+            "# No CUDA device visible, so boundary costs were not measured and the",
+            "# base profile's estimates are used.",
         ]
 
-    lines += [
-        "",
-        "# Boundary costs cannot be measured without running two engines against",
-        "# one buffer. Time a hand-off in the vendor runtime and put the numbers",
-        "# here; until then the base profile's estimates are used.",
-        "# boundary_sync_ms:",
-        "#   GPU->NPU: 0.110",
-        "# boundary_ms_per_mb:",
-        "#   GPU->NPU: 0.65",
-        "",
-    ]
+    lines.append("")
 
     out = pathlib.Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -1,16 +1,16 @@
-# Default run. Small enough to finish on a laptop CPU or a single small GPU.
+# Default run. Sized for one RTX 5070 class GPU with 16 GB of VRAM.
 # Override anything from the command line:
-#   python -m src.cli assign --set hardware.latency_budget_ms=12
-name: cope-qwen05b-generic
+#   python -m src.cli assign --set hardware.latency_budget_ms=0.8
+name: cope-qwen05b-rtx5070
 notes: >
-  Baseline CoPE run on Qwen2.5-0.5B-Instruct against the generic unified-memory
-  SoC profile. Change hardware.profile once you have a profile for your target
-  chip.
+  Baseline CoPE run on Qwen2.5-0.5B-Instruct against the rtx5070_16gb profile.
+  Replace the profile's modelled numbers with your own measurements from
+  scripts/measure_engines.py as soon as the first week allows.
 
 model:
   name: Qwen/Qwen2.5-0.5B-Instruct
-  dtype: float32          # float32 on CPU, bfloat16 on a GPU that supports it
-  device: cpu             # cpu | cuda | mps
+  dtype: bfloat16         # bfloat16 on the GPU; use float32 if you fall back to CPU
+  device: cuda            # cuda | cpu | mps
   max_seq_len: 1024
   trust_remote_code: false
 
@@ -43,14 +43,20 @@ quant:
   keep_fp16_modules: [embed_tokens, lm_head]
 
 hardware:
-  profile: generic_unified_soc
+  profile: rtx5070_16gb
   profiles_dir: configs/hardware
-  # Budgets for Qwen2.5-0.5B on the generic profile. FP16 on the GPU costs
-  # about 12.9 ms/token and 700 MB, so these budgets are tight enough that the
-  # solver has to make real trade-offs. Loosen them and it will (correctly)
-  # hand back FP16 on one engine.
-  latency_budget_ms: 10.0     # per decoded token
-  memory_budget_mb: 700.0
+  # Budgets for Qwen2.5-0.5B on the rtx5070_16gb profile. BF16 on the tensor
+  # core costs about 1.17 ms/token and 716 MB of VRAM, so these budgets are
+  # tight enough that the solver has to make real trade-offs. Loosen them and
+  # it will (correctly) hand back BF16 on one backend.
+  #
+  # The memory budget is deliberately far below the card's 16 GB: a 0.5B model
+  # fits many times over, so if you set the budget to the real VRAM capacity
+  # nothing binds and the placement question disappears. Treat it as the VRAM
+  # you are willing to spend on weights, and raise it as you move to larger
+  # models where the capacity really is the wall.
+  latency_budget_ms: 0.65     # per decoded token
+  memory_budget_mb: 300.0
   use_measured_costs: false
   measured_costs_path: null
 

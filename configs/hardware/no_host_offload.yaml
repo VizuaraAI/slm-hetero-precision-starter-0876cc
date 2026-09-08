@@ -1,0 +1,62 @@
+# Backend-menu ablation: rtx5070_16gb with HOST removed.
+#
+# Everything stays in VRAM, so the solver may still mix TCORE and WONLY but can
+# never buy memory back by streaming a block over PCIe. Comparing this against
+# rtx5070_16gb isolates what offload contributes once its PCIe cost is charged
+# honestly, which is the ablation row "no host offload" in the paper:
+#
+#   python -m src.cli assign --set hardware.profile=no_host_offload
+
+name: no_host_offload
+shared_memory_mb: 15360.0
+notes: >
+  Same two on-GPU backends as rtx5070_16gb, without the host offload path. Use
+  it to separate the contribution of format choice from the contribution of
+  moving weights out of VRAM.
+
+engines:
+  - name: TCORE
+    supported_bits: [16, 8, 4]
+    resident: true
+    gmacs_per_s:
+      16: 90000.0
+      8: 180000.0
+      4: 340000.0
+    mem_bw_gb_s: 700.0
+    dispatch_ms: 0.008
+    energy_per_mac:
+      16: 1.00
+      8: 0.55
+      4: 0.32
+    # The native 4-bit format has a fixed block size and an FP8 scale, so it is
+    # a coarser grid than the group-wise integer one the profiler measures.
+    quality_factor:
+      8: 1.05
+      4: 1.35
+
+  - name: WONLY
+    supported_bits: [8, 4, 3]
+    resident: true
+    gmacs_per_s:
+      8: 45000.0
+      4: 40000.0
+      3: 34000.0
+    mem_bw_gb_s: 640.0
+    dispatch_ms: 0.008
+    energy_per_mac:
+      8: 0.70
+      4: 0.48
+      3: 0.42
+    # The reference grid: this is what src/sensitivity.py actually measures.
+    quality_factor:
+      8: 1.00
+      4: 1.00
+      3: 1.00
+
+boundary_sync_ms:
+  TCORE->WONLY: 0.004
+  WONLY->TCORE: 0.004
+
+boundary_ms_per_mb:
+  TCORE->WONLY: 0.05
+  WONLY->TCORE: 0.05

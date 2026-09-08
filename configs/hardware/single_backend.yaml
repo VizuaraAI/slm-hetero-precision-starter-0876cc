@@ -1,0 +1,37 @@
+# Single-backend control profile.
+#
+# The same TCORE numbers as rtx5070_16gb, with WONLY and HOST removed. Use it
+# to produce the "mixed precision, single backend" and "uniform precision"
+# baseline rows of the paper's table without touching any other code:
+#
+#   python -m src.cli assign --set hardware.profile=single_backend
+
+name: single_backend
+shared_memory_mb: 15360.0
+notes: >
+  Control profile with one execution backend. Any difference between a plan
+  solved here and a plan solved on rtx5070_16gb is attributable to the backend
+  degree of freedom rather than to mixed precision.
+
+engines:
+  - name: TCORE
+    supported_bits: [16, 8, 4]
+    resident: true
+    gmacs_per_s:
+      16: 90000.0
+      8: 180000.0
+      4: 340000.0
+    mem_bw_gb_s: 700.0
+    dispatch_ms: 0.008
+    energy_per_mac:
+      16: 1.00
+      8: 0.55
+      4: 0.32
+    # The native 4-bit format has a fixed block size and an FP8 scale, so it is
+    # a coarser grid than the group-wise integer one the profiler measures.
+    quality_factor:
+      8: 1.05
+      4: 1.35
+
+boundary_sync_ms: {}
+boundary_ms_per_mb: {}

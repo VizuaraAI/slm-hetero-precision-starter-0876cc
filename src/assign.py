@@ -1,8 +1,8 @@
-"""Layer-to-engine precision placement.
+"""Layer-to-backend precision placement.
 
 A transformer is a chain, so the placement problem is a shortest path through a
-trellis whose nodes are ``(layer, engine, bits)`` and whose edges carry the
-boundary cost of switching engines. That means the optimum is reachable by a
+trellis whose nodes are ``(layer, backend, bits)`` and whose edges carry the
+boundary cost of switching backends. That means the optimum is reachable by a
 plain dynamic program, exactly, in milliseconds. No reinforcement learning, no
 evolutionary search, no gradient estimator, which is a nice property to be able
 to state in a paper.
@@ -21,9 +21,9 @@ import pathlib
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from src.hardware import LayerShape, SoCProfile
+from src.hardware import LayerShape, DeviceProfile
 
-Option = Tuple[str, int]  # (engine name, weight bits)
+Option = Tuple[str, int]  # (backend name, weight bits)
 
 
 # --------------------------------------------------------------------------
@@ -33,7 +33,7 @@ Option = Tuple[str, int]  # (engine name, weight bits)
 
 @dataclass
 class Plan:
-    """One assignment of every block to an (engine, precision) pair."""
+    """One assignment of every block to a (backend, precision) pair."""
 
     assignments: List[Option]
     quality_loss: float = 0.0
@@ -63,6 +63,8 @@ class Plan:
         )
 
     def engine_histogram(self) -> Dict[str, int]:
+        """How many blocks landed on each execution backend."""
+
         hist: Dict[str, int] = {}
         for engine, _ in self.assignments:
             hist[engine] = hist.get(engine, 0) + 1
@@ -95,9 +97,9 @@ class Plan:
         return plan
 
     def table(self) -> str:
-        rows = ["idx  engine  bits", "---  ------  ----"]
+        rows = ["idx  backend  bits", "---  -------  ----"]
         for i, (engine, bits) in enumerate(self.assignments):
-            rows.append(f"{i:>3}  {engine:>6}  {bits:>4}")
+            rows.append(f"{i:>3}  {engine:>7}  {bits:>4}")
         return "\n".join(rows)
 
 
@@ -110,8 +112,10 @@ class Plan:
 class SensitivityTable:
     """``S[layer][bits]``: quality loss from running that layer at that width.
 
-    Produced by :mod:`src.sensitivity`. Loss is measured against the FP16
-    model, so ``S[l][16]`` is 0 by construction.
+    Produced by :mod:`src.sensitivity`. Loss is measured against the BF16
+    model, so ``S[l][16]`` is 0 by construction. The table is keyed by bit
+    width alone; the backend's own grid is carried separately by
+    ``DeviceProfile.quality_scale``.
     """
 
     values: Dict[int, Dict[int, float]] = field(default_factory=dict)
@@ -148,7 +152,7 @@ class SensitivityTable:
 def score_plan(
     assignments: Sequence[Option],
     shapes: Sequence[LayerShape],
-    profile: SoCProfile,
+    profile: DeviceProfile,
     sensitivity: SensitivityTable,
     group_size: int = 128,
 ) -> Plan:
@@ -157,12 +161,12 @@ def score_plan(
     plan = Plan(assignments=list(assignments))
     prev_engine: Optional[str] = None
     for shape, (engine, bits) in zip(shapes, assignments):
-        plan.quality_loss += sensitivity.get(shape.index, bits)
+        plan.quality_loss += sensitivity.get(shape.index, bits) * profile.quality_scale(engine, bits)
         plan.latency_ms += profile.layer_latency_ms(shape, engine, bits)
         boundary = profile.boundary_latency_ms(prev_engine, engine, shape)
         plan.boundary_ms += boundary
         plan.latency_ms += boundary
-        plan.memory_mb += profile.layer_memory_mb(shape, bits, group_size)
+        plan.memory_mb += profile.layer_memory_mb(shape, bits, group_size, engine)
         plan.energy += profile.layer_energy(shape, engine, bits)
         prev_engine = engine
     return plan
@@ -175,7 +179,7 @@ def score_plan(
 
 def solve_relaxed(
     shapes: Sequence[LayerShape],
-    profile: SoCProfile,
+    profile: DeviceProfile,
     sensitivity: SensitivityTable,
     candidate_bits: Sequence[int],
     lam_latency: float,
@@ -187,12 +191,12 @@ def solve_relaxed(
     """Exact DP for the Lagrangian-relaxed objective.
 
     Minimises ``sum_l S(l, b_l) + lam * latency + mu * memory``, where latency
-    includes the engine-boundary term on every edge.
+    includes the backend-boundary term on every edge.
     """
 
     options = profile.options(candidate_bits)
     if not options:
-        raise ValueError("no (engine, bits) option is supported by this profile")
+        raise ValueError("no (backend, bits) option is supported by this profile")
     pinned = set(pinned_fp16_layers)
 
     # best[o] = (cost so far, back pointer into the previous layer's options)
@@ -206,7 +210,7 @@ def solve_relaxed(
             if (bits >= 16 or shape.index not in pinned)
         ]
         if not allowed:
-            raise ValueError(f"layer {shape.index} is pinned to FP16 but no engine supports it")
+            raise ValueError(f"layer {shape.index} is pinned to FP16 but no backend supports it")
 
         node_cost = {}
         for i in allowed:
@@ -214,8 +218,9 @@ def solve_relaxed(
             lat = profile.layer_latency_ms(shape, engine, bits)
             if lat == float("inf"):
                 continue
-            mem = profile.layer_memory_mb(shape, bits, group_size)
-            node_cost[i] = sensitivity.get(shape.index, bits) + lam_latency * lat + mu_memory * mem
+            mem = profile.layer_memory_mb(shape, bits, group_size, engine)
+            quality = sensitivity.get(shape.index, bits) * profile.quality_scale(engine, bits)
+            node_cost[i] = quality + lam_latency * lat + mu_memory * mem
         if not node_cost:
             raise ValueError(f"no runnable option for layer {shape.index}")
 
@@ -262,7 +267,7 @@ def solve_relaxed(
 
 def solve(
     shapes: Sequence[LayerShape],
-    profile: SoCProfile,
+    profile: DeviceProfile,
     sensitivity: SensitivityTable,
     candidate_bits: Sequence[int],
     latency_budget_ms: float,
@@ -336,13 +341,13 @@ def _violation(plan: Plan, latency_budget_ms: float, memory_budget_mb: float) ->
 
 def uniform_plan(
     shapes: Sequence[LayerShape],
-    profile: SoCProfile,
+    profile: DeviceProfile,
     sensitivity: SensitivityTable,
     bits: int,
     engine: str,
     group_size: int = 128,
 ) -> Plan:
-    """Every layer at one precision on one engine: the standard approach."""
+    """Every layer at one precision on one backend: the standard approach."""
 
     plan = score_plan([(engine, bits)] * len(shapes), shapes, profile, sensitivity, group_size)
     plan.solver = f"uniform(w{bits},{engine})"
@@ -351,7 +356,7 @@ def uniform_plan(
 
 def sensitivity_only_plan(
     shapes: Sequence[LayerShape],
-    profile: SoCProfile,
+    profile: DeviceProfile,
     sensitivity: SensitivityTable,
     candidate_bits: Sequence[int],
     engine: str,
@@ -361,13 +366,13 @@ def sensitivity_only_plan(
     lambda_steps: int = 48,
     lambda_max: float = 50.0,
 ) -> Plan:
-    """Mixed precision, single engine: the HAWQ/HAQ style ablation.
+    """Mixed precision, single backend: the HAWQ/HAQ style ablation.
 
-    This is the comparison that isolates the contribution of heterogeneity, as
-    opposed to the contribution of mixed precision on its own.
+    This is the comparison that isolates the contribution of the backend
+    choice, as opposed to the contribution of mixed precision on its own.
     """
 
-    single = SoCProfile(
+    single = DeviceProfile(
         name=f"{profile.name}:{engine}-only",
         engines=[profile.engine(engine)],
         boundary_ms_per_mb={},
@@ -385,13 +390,13 @@ def sensitivity_only_plan(
         lambda_steps=lambda_steps,
         lambda_max=lambda_max,
     )
-    plan.solver = f"mixed-precision-single-engine({engine})"
+    plan.solver = f"mixed-precision-single-backend({engine})"
     return plan
 
 
 def greedy_plan(
     shapes: Sequence[LayerShape],
-    profile: SoCProfile,
+    profile: DeviceProfile,
     sensitivity: SensitivityTable,
     candidate_bits: Sequence[int],
     latency_budget_ms: float,
@@ -416,7 +421,7 @@ def greedy_plan(
             min(
                 viable,
                 key=lambda o: (
-                    sensitivity.get(shape.index, o[1]),
+                    sensitivity.get(shape.index, o[1]) * profile.quality_scale(o[0], o[1]),
                     profile.layer_latency_ms(shape, o[0], o[1]),
                 ),
             )
@@ -440,7 +445,7 @@ def greedy_plan(
 
 def pareto_sweep(
     shapes: Sequence[LayerShape],
-    profile: SoCProfile,
+    profile: DeviceProfile,
     sensitivity: SensitivityTable,
     candidate_bits: Sequence[int],
     memory_budget_mb: float,

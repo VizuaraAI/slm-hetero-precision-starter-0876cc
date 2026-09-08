@@ -1,12 +1,12 @@
-"""CoPE: compression-aware fine-tuning with layer-to-engine precision placement.
+"""CoPE: compression-aware fine-tuning with layer-to-backend precision placement.
 
 Package layout:
 
 * :mod:`src.config`      typed run configuration, loaded from ``configs/*.yaml``
 * :mod:`src.quant`       fake-quantisation primitives (STE) used everywhere
-* :mod:`src.hardware`    per-engine cost model for a shared-memory SoC
+* :mod:`src.hardware`    per-backend cost model for one accelerator
 * :mod:`src.sensitivity` per-layer, per-precision quality sensitivity profiling
-* :mod:`src.assign`      exact chain dynamic program that picks (engine, bits)
+* :mod:`src.assign`      exact chain dynamic program that picks (backend, bits)
 * :mod:`src.data`        calibration and evaluation data loaders
 * :mod:`src.models`      model loading and transformer-block enumeration
 * :mod:`src.finetune`    compression-aware fine-tuning under a fixed plan

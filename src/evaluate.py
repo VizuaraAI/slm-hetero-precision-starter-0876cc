@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from src.assign import Plan
-from src.hardware import LayerShape, SoCProfile
+from src.hardware import LayerShape, DeviceProfile
 
 
 @dataclass
@@ -138,7 +138,7 @@ def evaluate_quality(
 
 
 def cost_from_plan(
-    plan: Plan, shapes: Sequence[LayerShape], profile: SoCProfile
+    plan: Plan, shapes: Sequence[LayerShape], profile: DeviceProfile
 ) -> Dict[str, object]:
     """Pull the modelled cost numbers out of an already-scored plan."""
 
@@ -159,9 +159,9 @@ def measured_decode_latency(
 ) -> float:
     """Wall-clock milliseconds per decoded token on the machine you are on.
 
-    This is not the SoC number; it is a sanity check that the fake-quantised
-    model still runs, and a reference point for how far the modelled latency
-    is from anything real. Report it as such.
+    This is not the device-profile number; it is a sanity check that the
+    fake-quantised model still runs, and a reference point for how far the
+    modelled latency is from anything real. Report it as such.
     """
 
     import time
@@ -192,7 +192,7 @@ def evaluate_plan(
     setter,
     plan: Plan,
     shapes: Sequence[LayerShape],
-    profile: SoCProfile,
+    profile: DeviceProfile,
     ppl_windows: Sequence[torch.Tensor],
     task_examples: Dict[str, Sequence[dict]],
     device: str = "cpu",

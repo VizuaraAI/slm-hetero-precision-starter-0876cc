@@ -22,8 +22,8 @@ class ModelConfig:
 
     name: str = "Qwen/Qwen2.5-0.5B-Instruct"
     revision: Optional[str] = None
-    dtype: str = "float32"  # master weights during fine-tuning
-    device: str = "cpu"  # "cpu", "cuda", "mps"
+    dtype: str = "bfloat16"  # master weights during fine-tuning
+    device: str = "cuda"  # "cuda", "cpu", "mps"
     max_seq_len: int = 1024
     trust_remote_code: bool = False
 
@@ -62,7 +62,7 @@ class QuantConfig:
     weight_symmetric: bool = True
     # Group size for sub-8-bit weights, mirroring GPTQ/AWQ style kernels.
     group_size: int = 128
-    # Activations follow the engine, not the layer, so they get one setting.
+    # Activations follow the backend, not the layer, so they get one setting.
     activation_bits: int = 16
     activation_granularity: str = "per_tensor"
     # Modules inside a block that are quantised. Everything else stays FP16.
@@ -86,13 +86,14 @@ class QuantConfig:
 
 @dataclass
 class HardwareConfig:
-    """Which SoC profile to plan against."""
+    """Which device profile to plan against."""
 
-    profile: str = "generic_unified_soc"
+    profile: str = "rtx5070_16gb"
     profiles_dir: str = "configs/hardware"
-    # Budgets the placement solver must respect.
-    latency_budget_ms: float = 10.0  # per decoded token
-    memory_budget_mb: float = 700.0
+    # Budgets the placement solver must respect. The memory budget counts only
+    # blocks on a VRAM-resident backend, so it is an accelerator-memory budget.
+    latency_budget_ms: float = 0.65  # per decoded token
+    memory_budget_mb: float = 300.0
     # Set to true once you have real on-device measurements to replace the
     # analytic numbers in the profile file.
     use_measured_costs: bool = False
@@ -103,7 +104,7 @@ class HardwareConfig:
 class AssignConfig:
     """Placement solver settings."""
 
-    # Weight on the engine-boundary term when scoring a plan. The DP always
+    # Weight on the backend-boundary term when scoring a plan. The DP always
     # accounts for boundary latency; this scales how much a boundary also
     # costs in the quality objective (conversions add rounding noise).
     boundary_quality_weight: float = 0.0

@@ -23,8 +23,7 @@ pandas>=2.2
 # autoawq>=0.2               # AWQ baseline
 # lm-eval>=0.4.3             # standardised harness, for the final numbers
 
-# Optional on-device runtimes, one per target. Install only the one that
-# matches your chip.
-# onnxruntime>=1.18          # generic, with the QNN or OpenVINO execution provider
-# openvino>=2024.3           # Intel Core Ultra NPU
-# coremltools>=8.0           # Apple silicon CPU / GPU / ANE
+# Optional low-bit GPU kernels. You need these only when you stop simulating
+# quantisation and want to measure a real backend's throughput for the profile.
+# gptqmodel>=1.0             # Marlin-style INT4/INT3 weight-only kernels (WONLY)
+# torchao>=0.5               # native FP8 and low-bit tensor-core paths (TCORE)

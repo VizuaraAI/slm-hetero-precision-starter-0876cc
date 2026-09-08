@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Trace the quality versus latency frontier by re-solving at several budgets.
 # Run this after `profile`; it does not need fine-tuning, so it is fast and it
-# is the quickest way to see whether heterogeneity buys anything on your chip.
+# is the quickest way to see whether the backend choice buys anything on your GPU.
 #
 #   ./scripts/sweep_budget.sh
-#   ./scripts/sweep_budget.sh configs/my_chip.yaml "8 10 12 16 20 30"
+#   ./scripts/sweep_budget.sh configs/my_gpu.yaml "0.45 0.55 0.65 0.80 1.00"
 
 set -euo pipefail
 
 CONFIG="${1:-configs/default.yaml}"
-BUDGETS="${2:-8 10 12 16 20 26 34 50}"
+BUDGETS="${2:-0.45 0.50 0.55 0.60 0.65 0.75 0.90 1.20}"
 cd "$(dirname "$0")/.."
 
 for ms in $BUDGETS; do
